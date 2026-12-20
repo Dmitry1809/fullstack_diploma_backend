@@ -1,0 +1,32 @@
+# Python и байткод
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Виртуальное окружение
+.venv/
+venv/
+env/
+
+# Переменные окружения и секреты
+.env
+.env.*
+!.env.example
+
+# Локальное файловое хранилище и логи
+storage_data/
+*.log
+
+# Локальные БД (на случай отладки)
+*.sqlite3
+*.sqlite3-journal
+
+# IDE и ОС
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
