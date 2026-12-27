@@ -7,12 +7,10 @@ from .validators import (
     validate_username_value,
 )
 
-
 class UserSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = ['id', 'username', 'full_name', 'email', 'is_admin']
-
 
 class AdminUserSerializer(serializers.ModelSerializer):
     files_count = serializers.IntegerField(read_only=True)
@@ -21,7 +19,6 @@ class AdminUserSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = ['id', 'username', 'full_name', 'email', 'is_admin', 'files_count', 'total_size']
-
 
 class RegisterSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True)
@@ -57,8 +54,9 @@ class RegisterSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         return User.objects.create_user(**validated_data)
 
-
 class StoredFileSerializer(serializers.ModelSerializer):
+    share_url = serializers.SerializerMethodField()
+
     class Meta:
         model = StoredFile
         fields = [
@@ -69,5 +67,21 @@ class StoredFileSerializer(serializers.ModelSerializer):
             'uploaded_at',
             'last_downloaded_at',
             'public_token',
+            'share_url',
         ]
-        read_only_fields = ['id', 'size', 'uploaded_at', 'last_downloaded_at', 'public_token']
+        read_only_fields = [
+            'id',
+            'size',
+            'uploaded_at',
+            'last_downloaded_at',
+            'public_token',
+            'share_url',
+        ]
+
+    def get_share_url(self, obj: StoredFile) -> str:
+        relative_url = f'/api/public/{obj.public_token}/'
+        request = self.context.get('request')
+        if request is not None:
+            return request.build_absolute_uri(relative_url)
+        return relative_url
+

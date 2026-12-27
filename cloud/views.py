@@ -1,9 +1,12 @@
 import logging
 import mimetypes
+import os
 import shutil
+import tempfile
 import uuid
 from pathlib import Path
 from django.contrib.auth import authenticate, login, logout
+from django.db import transaction
 from django.db.models import Count, Sum
 from django.db.models.functions import Coalesce
 from django.http import FileResponse, HttpResponse
@@ -12,6 +15,7 @@ from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import ensure_csrf_cookie
 from rest_framework import status
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
@@ -28,16 +32,25 @@ from .serializers import (
 
 logger = logging.getLogger('cloud')
 
-
 def _safe_disk_path(relative_path: str) -> Path:
-    full_path = (config.STORAGE_ROOT / relative_path).resolve()
-    full_path.relative_to(config.STORAGE_ROOT)
-    return full_path
+    parts = Path(relative_path).parts
+    if not parts or Path(relative_path).is_absolute() or '..' in parts:
+        raise DRFValidationError({'detail': 'Некорректный путь в хранилище.'})
 
+    root_real = os.path.realpath(str(config.STORAGE_ROOT))
+    candidate = os.path.join(root_real, *parts)
+    if os.path.islink(candidate):
+        raise DRFValidationError({'detail': 'Символические ссылки в хранилище запрещены.'})
+
+    target_real = os.path.realpath(candidate)
+    if os.path.commonpath([root_real, target_real]) != root_real:
+        raise DRFValidationError({'detail': 'Попытка выхода за пределы хранилища.'})
+
+    return Path(target_real)
 
 def _stream_file(record: StoredFile, inline: bool = False):
     disk_path = _safe_disk_path(record.file_path)
-    if not disk_path.exists():
+    if not disk_path.is_file():
         logger.error('Файл отсутствует на диске: id=%s path=%s', record.id, disk_path)
         return Response(
             {'detail': 'Файл не найден на сервере.'},
@@ -57,7 +70,6 @@ def _stream_file(record: StoredFile, inline: bool = False):
         content_type=content_type,
     )
 
-
 @method_decorator(ensure_csrf_cookie, name='dispatch')
 class MeView(APIView):
     permission_classes = [IsAuthenticated]
@@ -65,7 +77,6 @@ class MeView(APIView):
     def get(self, request):
         logger.debug('Запрос профиля текущего пользователя: %s', request.user.username)
         return Response(UserSerializer(request.user).data)
-
 
 @method_decorator(ensure_csrf_cookie, name='dispatch')
 class RegisterView(APIView):
@@ -82,7 +93,6 @@ class RegisterView(APIView):
         login(request, user)
         logger.info('Зарегистрирован новый пользователь: %s (id=%s)', user.username, user.id)
         return Response(UserSerializer(user).data, status=status.HTTP_201_CREATED)
-
 
 @method_decorator(ensure_csrf_cookie, name='dispatch')
 class LoginView(APIView):
@@ -116,7 +126,6 @@ class LoginView(APIView):
         logger.info('Вход выполнен: %s (admin=%s)', user.username, user.is_admin)
         return Response(UserSerializer(user).data)
 
-
 class LogoutView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -124,7 +133,6 @@ class LogoutView(APIView):
         logger.info('Выход пользователя: %s', request.user.username)
         logout(request)
         return Response(status=status.HTTP_204_NO_CONTENT)
-
 
 class AdminUsersListView(APIView):
     permission_classes = [IsAuthenticated, IsAdminFlag]
@@ -136,7 +144,6 @@ class AdminUsersListView(APIView):
         ).order_by('id')
         logger.debug('Администратор %s запросил список пользователей', request.user.username)
         return Response(AdminUserSerializer(queryset, many=True).data)
-
 
 class AdminUserDetailView(APIView):
     permission_classes = [IsAuthenticated, IsAdminFlag]
@@ -216,7 +223,12 @@ class FilesCollectionView(APIView):
             owner.username,
             files.count(),
         )
-        return Response(StoredFileSerializer(files, many=True).data)
+        serializer = StoredFileSerializer(
+            files,
+            many=True,
+            context={'request': request},
+        )
+        return Response(serializer.data)
 
     def post(self, request):
         owner, err = self._resolve_owner(request, request.data.get('user_id'))
@@ -237,24 +249,67 @@ class FilesCollectionView(APIView):
         disk_path = _safe_disk_path(rel_path)
         disk_path.parent.mkdir(parents=True, exist_ok=True)
 
-        with disk_path.open('wb+') as destination:
-            for chunk in upload.chunks():
-                destination.write(chunk)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=disk_path.parent,
+                prefix='.upload_',
+                suffix='.tmp',
+                delete=False,
+            ) as tmp_file:
+                temp_path = Path(tmp_file.name)
+                for chunk in upload.chunks():
+                    tmp_file.write(chunk)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
 
-        record = StoredFile.objects.create(
-            owner=owner,
-            original_name=Path(upload.name).name,
-            size=upload.size,
-            comment=comment,
-            file_path=rel_path,
-        )
+            with transaction.atomic():
+                record = StoredFile.objects.create(
+                    owner=owner,
+                    original_name=Path(upload.name).name,
+                    size=upload.size,
+                    comment=comment,
+                    file_path=rel_path,
+                )
+                os.replace(temp_path, disk_path)
+                temp_path = None
+        except OSError as exc:
+            if temp_path and temp_path.exists():
+                temp_path.unlink(missing_ok=True)
+            if disk_path.exists():
+                disk_path.unlink(missing_ok=True)
+            logger.error(
+                'Ошибка ввода-вывода при сохранении файла (%s): %s',
+                upload.name,
+                exc,
+            )
+            return Response(
+                {'detail': 'Ошибка сохранения файла на сервере.'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        except Exception as exc:
+            if temp_path and temp_path.exists():
+                temp_path.unlink(missing_ok=True)
+            if disk_path.exists():
+                disk_path.unlink(missing_ok=True)
+            logger.error(
+                'Непредвиденная ошибка при загрузке файла (%s): %s',
+                upload.name,
+                exc,
+            )
+            return Response(
+                {'detail': 'Не удалось завершить загрузку файла.'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
         logger.info(
             'Загружен файл id=%s (%s) в хранилище %s',
             record.id,
             record.original_name,
             owner.username,
         )
-        return Response(StoredFileSerializer(record).data, status=status.HTTP_201_CREATED)
+        serializer = StoredFileSerializer(record, context={'request': request})
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
 class FileDetailView(APIView):
@@ -307,7 +362,8 @@ class FileDetailView(APIView):
             updated_fields,
             request.user.username,
         )
-        return Response(StoredFileSerializer(record).data)
+        serializer = StoredFileSerializer(record, context={'request': request})
+        return Response(serializer.data)
 
     def delete(self, request, file_id: int):
         record, err = self._get_authorized_file(request, file_id)

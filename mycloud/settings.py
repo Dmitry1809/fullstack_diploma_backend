@@ -109,3 +109,6 @@ LOGGING = {
         },
     },
 }
+
+DATA_UPLOAD_MAX_MEMORY_SIZE = 524288000  # 500 МБ
+FILE_UPLOAD_MAX_MEMORY_SIZE = 5242880   # 5 МБ (всё, что больше, сразу идёт на диск)
